@@ -17,15 +17,26 @@ from cfmm2tar.rest_client import IncompleteDownload, RestClient, RestError, Seri
 
 STUDY = "1.2.3"
 PIXELS = bytes(range(128))
+REAL_SAFE_KEYRING = auth._safe_keyring
 
 
 @pytest.fixture(autouse=True)
-def clean(monkeypatch):
+def clean(monkeypatch, tmp_path_factory):
     for name in ("CFMM_TOKEN", "CFMM_CLIENT_ID", "CFMM_ISSUER"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(auth, "_env_token", None)
-    monkeypatch.setattr(auth, "_device_logins", {})
+    monkeypatch.setattr(auth, "_logins", {})
+    monkeypatch.setattr(auth, "_safe_keyring", lambda: None)
+    # so the lock file is not made in the real home folder
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
     monkeypatch.setattr(rest_client.time, "sleep", lambda s: None)
+
+
+@pytest.fixture
+def ring(monkeypatch):
+    fake = FakeKeyring()
+    monkeypatch.setattr(auth, "_safe_keyring", lambda: fake)
+    return fake
 
 
 def dicom(series, number, study=STUDY):
@@ -305,6 +316,177 @@ def test_env_token_removed_but_reusable(monkeypatch):
 def test_no_token():
     with pytest.raises(auth.AuthError):
         auth.get_provider()
+
+
+class FakeKeyring:
+    """In memory; the real system keyring is never touched by these tests."""
+
+    def __init__(self):
+        self.data = {}
+
+    def get_password(self, service, user):
+        return self.data.get((service, user))
+
+    def set_password(self, service, user, text):
+        self.data[service, user] = text
+
+    def delete_password(self, service, user):
+        del self.data[service, user]
+
+
+START = (200, {"device_code": "d", "user_code": "U", "verification_uri": "https://x"})
+
+
+def tokens(n, **kw):
+    return 200, {
+        "access_token": f"a{n}", "refresh_token": f"r{n}", "expires_in": 300, **kw
+    }  # fmt: skip
+
+
+class Login:
+    """A fake login server: queue replies, then see what was sent."""
+
+    def __init__(self, monkeypatch):
+        self.replies, self.sent = [], []
+        monkeypatch.setattr(auth.LoginProvider, "_post", self.post)
+        monkeypatch.setattr(auth.LoginProvider, "_start_keepalive", lambda s: None)
+        monkeypatch.setattr(auth.time, "sleep", lambda s: None)
+
+    def post(self, path, data):
+        self.sent.append((path, data))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+@pytest.fixture
+def idp(monkeypatch):
+    return Login(monkeypatch)
+
+
+def provider(**kw):
+    return auth.LoginProvider("client", out=io.StringIO(), **kw)
+
+
+def test_login_saves_only_refresh_token(idp, ring):
+    idp.replies = [START, (400, {"error": "authorization_pending"}), tokens(1)]
+    p = provider()
+    assert p.login() and p.get_token() == "a1"
+    (saved,) = ring.data.values()
+    assert "r1" in saved and "a1" not in saved
+    assert "a1" not in p._out.getvalue() and "https://x" in p._out.getvalue()
+    start, _, poll = (d for _, d in idp.sent)
+    digest = auth.hashlib.sha256(poll["code_verifier"].encode()).digest()
+    challenge = auth.base64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+    assert start["code_challenge"] == challenge and "offline" not in start["scope"]
+
+
+def test_offline_scope(idp, ring):
+    idp.replies = [START, tokens(1)]
+    provider().login(offline=True)
+    assert "offline_access" in idp.sent[0][1]["scope"]
+
+
+def test_next_run_uses_saved_login(idp, ring):
+    idp.replies = [START, tokens(1), tokens(2)]
+    provider().login()
+    assert provider(interactive=False).get_token() == "a2"
+    assert idp.sent[-1][1]["refresh_token"] == "r1"
+    assert "r2" in str(ring.data)
+
+
+def test_renews_after_rejection_with_token_from_other_process(idp, ring):
+    idp.replies = [START, tokens(1), tokens(3)]
+    p = provider()
+    p.login()
+    auth.KeyringStore(auth.DEFAULT_ISSUER).save("client", "r2")
+    assert p.refresh("a1") and p.get_token() == "a3"
+    assert idp.sent[-1][1]["refresh_token"] == "r2"
+
+
+def test_expired_login_does_not_wait_for_input(idp, ring):
+    auth.KeyringStore(auth.DEFAULT_ISSUER).save("client", "old")
+    idp.replies = [(400, {"error": "invalid_grant"})]
+    with pytest.raises(auth.AuthError, match="cfmm2tar login"):
+        provider(interactive=False).get_token()
+    assert not ring.data
+
+
+def test_temporary_failure_keeps_login(idp, ring):
+    auth.KeyringStore(auth.DEFAULT_ISSUER).save("client", "r1")
+    idp.replies = [(503, {}), auth.AuthError("offline"), tokens(2)]
+    p = provider(interactive=True)
+    for _ in range(2):
+        with pytest.raises(auth.AuthError):
+            p.get_token()
+        assert "r1" in str(ring.data)
+    assert p.get_token() == "a2"
+
+
+def test_logout_elsewhere_stops_renewal(idp, ring):
+    idp.replies = [START, tokens(1)]
+    p = provider(interactive=False)
+    p.login()
+    ring.data.clear()
+    assert not p.refresh("a1")
+
+
+def test_keepalive_renews_halfway(idp, ring, monkeypatch):
+    idp.replies = [START, tokens(1, refresh_expires_in=1800), tokens(2, refresh_expires_in=1800)]
+    p = provider()
+    p.login()
+    p._keepalive_once()
+    assert len(idp.sent) == 2
+    now = auth.time.time()
+    monkeypatch.setattr(auth.time, "time", lambda: now + 1000)
+    p._keepalive_once()
+    assert p._refresh == "r2"
+
+
+def test_without_keyring_login_lasts_for_the_run(idp, monkeypatch):
+    idp.replies = [START, tokens(1), tokens(2)]
+    p = provider(interactive=True)
+    assert p.get_token() == "a1"
+    assert p.refresh("a1") and p.get_token() == "a2"
+
+
+def test_login_denied(idp, ring):
+    idp.replies = [START, (400, {"error": "access_denied"})]
+    with pytest.raises(auth.AuthError, match="access_denied"):
+        provider().login()
+
+
+def test_commands(idp, ring, capsys):
+    idp.replies = [START, tokens(1), tokens(2), (204, {})]
+    assert auth.main(["login", "--client-id", "client"]) == 0
+    assert auth.main(["status"]) == 0
+    assert auth.main(["logout"]) == 0
+    assert idp.sent[-1] == ("/logout", {"refresh_token": "r2"}) and not ring.data
+    assert auth.main(["status"]) == 1
+    captured = capsys.readouterr()
+    assert not any(t in captured.out + captured.err for t in ("a1", "r1", "a2", "r2"))
+
+
+def test_login_command_needs_keyring(idp, capsys):
+    assert auth.main(["login", "--client-id", "client"]) == 1
+    assert "keyring" in capsys.readouterr().err and not idp.sent
+
+
+@pytest.mark.parametrize(
+    "module, priority, ok",
+    [
+        ("keyring.backends.SecretService", 5, True),
+        ("keyring.backends.null", -1, False),
+        ("keyrings.alt.file", 5, False),
+    ],
+)
+def test_unsafe_keyrings_rejected(monkeypatch, module, priority, ok):
+    keyring = pytest.importorskip("keyring")
+    backend = type("K", (), {"priority": priority, "__module__": module})()
+    monkeypatch.setattr(keyring, "get_keyring", lambda: backend)
+    monkeypatch.setattr(auth, "_safe_keyring", REAL_SAFE_KEYRING)
+    assert (auth._safe_keyring() is not None) is ok
 
 
 # ---- command line and API ----

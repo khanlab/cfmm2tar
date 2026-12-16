@@ -15,7 +15,7 @@ import sys
 import tempfile
 
 # Import the main function from retrieve_cfmm_tar module
-from cfmm2tar import retrieve_cfmm_tar
+from cfmm2tar import auth, retrieve_cfmm_tar
 from cfmm2tar.auth import get_provider
 from cfmm2tar.rest_client import DEFAULT_REST_URL, SERIES_TAGS, RestClient, SeriesFilter
 
@@ -72,6 +72,10 @@ def parse_metadata_tags(metadata_tags_list):
 
 def main():
     """Main CLI entry point."""
+    # To use a folder with one of these names, write ./login and so on
+    if len(sys.argv) > 1 and sys.argv[1] in ("login", "logout", "status"):
+        sys.exit(auth.main(sys.argv[1:]))
+
     parser = argparse.ArgumentParser(
         description="Retrieves studies from dicom server based on Principal^Project, Date and/or PatientName. "
         "If no search strings provided, all studies are downloaded. "
@@ -191,7 +195,7 @@ Examples:
         choices=["dcm4che", "rest"],
         default="dcm4che",
         help="How to reach the server (default: dcm4che). 'rest' is experimental: it uses a token "
-        "(CFMM_TOKEN) instead of a password",
+        "from cfmm2tar login, or CFMM_TOKEN, instead of a password",
     )
     parser.add_argument(
         "--rest-url",

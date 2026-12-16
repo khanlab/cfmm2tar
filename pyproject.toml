@@ -108,6 +108,7 @@ cfmm2tar = { path = ".", editable = true }
 dcm4che-tools = ">=5.33.1,<6"
 pydicom = ">=3.0.1,<4"
 requests = ">=2.31,<3"
+keyring = ">=25,<26"
 
 [tool.pixi.feature.dev.dependencies]
 ruff = "*"
