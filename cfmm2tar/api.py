@@ -11,6 +11,28 @@ import tempfile
 from typing import Any
 
 from . import dcm4che_utils, retrieve_cfmm_tar
+from .auth import get_provider
+from .rest_client import DEFAULT_REST_URL, RestClient, SeriesFilter
+
+
+def _get_rest_client(backend, rest_url, series_filter=None):
+    """RestClient for backend="rest", or None for backend="dcm4che"."""
+    if backend == "rest":
+        return RestClient(get_provider(), rest_url)
+    if backend != "dcm4che":
+        raise ValueError(f"backend must be 'dcm4che' or 'rest', got: {backend}")
+    if series_filter:
+        raise ValueError("series_filter needs backend='rest'")
+    return None
+
+
+def query_series(
+    study_instance_uid: str,
+    series_filter: SeriesFilter | None = None,
+    rest_url: str = DEFAULT_REST_URL,
+) -> list[dict[str, Any]]:
+    """List the series of a study, using the REST backend (see cfmm2tar.auth for tokens)."""
+    return _get_rest_client("rest", rest_url).query_series(study_instance_uid, series_filter)
 
 
 def _get_credentials(
@@ -89,6 +111,8 @@ def query_metadata(
     force_refresh_trust_store: bool = False,
     return_type: str = "list",
     additional_tags: dict[str, str] | None = None,
+    backend: str = "dcm4che",
+    rest_url: str = DEFAULT_REST_URL,
 ) -> list[dict[str, Any]] | Any:
     """
     Query study metadata from the DICOM server without downloading files.
@@ -119,6 +143,8 @@ def query_metadata(
                         Dict maps DICOM tag (hex string) to field name.
                         Example: {"00100030": "PatientBirthDate", "00100040": "PatientSex"}
                         (default: None)
+        backend: "dcm4che" (default) or "rest", which uses a token instead of a password
+        rest_url: DICOMweb address for the REST backend
 
     Returns:
         If return_type="list": List of dictionaries, each containing:
@@ -175,7 +201,9 @@ def query_metadata(
         >>> print(studies[0]["PatientBirthDate"])
     """
     # Get credentials
-    username, password = _get_credentials(username, password, credentials_file)
+    rest_client = _get_rest_client(backend, rest_url)
+    if rest_client is None:
+        username, password = _get_credentials(username, password, credentials_file)
 
     # Validate return_type
     if return_type not in ["list", "dataframe"]:
@@ -190,6 +218,12 @@ def query_metadata(
                 "pandas is required for return_type='dataframe'. "
                 "Install it with: pip install pandas"
             ) from e
+
+    if rest_client is not None:
+        studies = rest_client.query_studies(
+            study_description, study_date, patient_name, additional_tags
+        )
+        return pd.DataFrame(studies) if return_type == "dataframe" else studies
 
     # Create dcm4che utils instance
     cfmm_dcm4che_utils = dcm4che_utils.Dcm4cheUtils(
@@ -232,6 +266,9 @@ def download_studies(
     skip_derived: bool = False,
     additional_tags: dict[str, str] | None = None,
     use_gzip: bool = False,
+    backend: str = "dcm4che",
+    rest_url: str = DEFAULT_REST_URL,
+    series_filter: SeriesFilter | None = None,
 ) -> str:
     """
     Download DICOM studies from the server and create tar archives.
@@ -267,6 +304,9 @@ def download_studies(
                         Example: {"00100030": "PatientBirthDate", "00100040": "PatientSex"}
                         (default: None)
         use_gzip: Create gzip-compressed tar files (.tar.gz instead of .tar) (default: False)
+        backend: "dcm4che" (default) or "rest", which uses a token instead of a password
+        rest_url: DICOMweb address for the REST backend
+        series_filter: SeriesFilter choosing which series to download (REST backend only)
 
     Returns:
         Path to the output directory containing the downloaded tar files
@@ -327,7 +367,9 @@ def download_studies(
         ... )
     """
     # Get credentials
-    username, password = _get_credentials(username, password, credentials_file)
+    rest_client = _get_rest_client(backend, rest_url, series_filter)
+    if rest_client is None:
+        username, password = _get_credentials(username, password, credentials_file)
 
     # Create output directory
     os.makedirs(output_dir, exist_ok=True)
@@ -363,6 +405,8 @@ def download_studies(
                 skip_derived=skip_derived,
                 additional_tags=additional_tags,
                 use_gzip=use_gzip,
+                rest_client=rest_client,
+                series_filter=series_filter,
             )
     else:
         # Single UID or wildcard
@@ -384,6 +428,8 @@ def download_studies(
             skip_derived=skip_derived,
             additional_tags=additional_tags,
             use_gzip=use_gzip,
+            rest_client=rest_client,
+            series_filter=series_filter,
         )
 
     # Clean up temp directory if empty
@@ -410,6 +456,9 @@ def download_studies_from_metadata(
     skip_derived: bool = False,
     additional_tags: dict[str, str] | None = None,
     use_gzip: bool = False,
+    backend: str = "dcm4che",
+    rest_url: str = DEFAULT_REST_URL,
+    series_filter: SeriesFilter | None = None,
 ) -> str:
     """
     Download DICOM studies using UIDs from metadata.
@@ -501,7 +550,9 @@ def download_studies_from_metadata(
         ... )
     """
     # Get credentials
-    username, password = _get_credentials(username, password, credentials_file)
+    rest_client = _get_rest_client(backend, rest_url, series_filter)
+    if rest_client is None:
+        username, password = _get_credentials(username, password, credentials_file)
 
     # Extract UIDs based on metadata type
     uids = []
@@ -591,6 +642,8 @@ def download_studies_from_metadata(
             skip_derived=skip_derived,
             additional_tags=additional_tags,
             use_gzip=use_gzip,
+            rest_client=rest_client,
+            series_filter=series_filter,
         )
 
     # Clean up temp directory if empty

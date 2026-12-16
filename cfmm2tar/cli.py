@@ -8,6 +8,7 @@ Updated: 2024 (Python 3 conversion)
 """
 
 import argparse
+import csv
 import getpass
 import os
 import sys
@@ -15,6 +16,8 @@ import tempfile
 
 # Import the main function from retrieve_cfmm_tar module
 from cfmm2tar import retrieve_cfmm_tar
+from cfmm2tar.auth import get_provider
+from cfmm2tar.rest_client import DEFAULT_REST_URL, SERIES_TAGS, RestClient, SeriesFilter
 
 
 def read_credentials(credentials_file):
@@ -182,6 +185,50 @@ Examples:
         help="Additional DICOM tags to include in metadata TSV. Format: TAG:NAME (e.g., 00100030:PatientBirthDate). Can be specified multiple times.",
     )
 
+    # REST backend options
+    parser.add_argument(
+        "--backend",
+        choices=["dcm4che", "rest"],
+        default="dcm4che",
+        help="How to reach the server (default: dcm4che). 'rest' is experimental: it uses a token "
+        "(CFMM_TOKEN) instead of a password",
+    )
+    parser.add_argument(
+        "--rest-url",
+        default=DEFAULT_REST_URL,
+        help="DICOMweb address for --backend rest (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--list-series",
+        action="store_true",
+        help="List matching series in series_metadata.tsv, without downloading (--backend rest)",
+    )
+    parser.add_argument(
+        "--series-uid",
+        action="append",
+        default=[],
+        help="Only this SeriesInstanceUID; can be repeated (--backend rest)",
+    )
+    parser.add_argument(
+        "--series-number",
+        action="append",
+        type=int,
+        default=[],
+        help="Only this series number; can be repeated (--backend rest)",
+    )
+    parser.add_argument(
+        "--series-description",
+        action="append",
+        default=[],
+        help="Only series with this description, * and ? allowed; can be repeated (--backend rest)",
+    )
+    parser.add_argument(
+        "--modality",
+        action="append",
+        default=[],
+        help="Only series of this modality, e.g. MR; can be repeated (--backend rest)",
+    )
+
     # Search options
     parser.add_argument(
         "-d",
@@ -221,6 +268,47 @@ Examples:
 
     args = parser.parse_args()
 
+    series_filter = SeriesFilter(
+        uids=args.series_uid,
+        numbers=args.series_number,
+        descriptions=args.series_description,
+        modalities=args.modality,
+    )
+    if args.backend != "rest" and (series_filter or args.list_series):
+        parser.error("choosing or listing series needs --backend rest")
+    if args.metadata_only and (series_filter or args.list_series):
+        parser.error("-m lists studies; use --list-series to list series")
+    rest_client = None
+    if args.backend == "rest":
+        try:
+            rest_client = RestClient(get_provider(), args.rest_url)
+        except (RuntimeError, ValueError) as e:
+            parser.error(str(e))
+
+    try:
+        run(args, rest_client, series_filter)
+    except RuntimeError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+def write_series_list(args, rest_client, series_filter, study_uids):
+    """Write series_metadata.tsv for --list-series."""
+    if not study_uids:
+        studies = rest_client.query_studies(args.study_search, args.date_search, args.name_search)
+        study_uids = [s["StudyInstanceUID"] for s in studies]
+    rows = [s for uid in study_uids for s in rest_client.query_series(uid, series_filter)]
+    path = os.path.join(args.output_dir, "series_metadata.tsv")
+    with open(path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=list(SERIES_TAGS.values()), delimiter="\t")
+        writer.writeheader()
+        writer.writerows(rows)
+    print(f"Found {len(rows)} series in {len(study_uids)} studies. Written to: {path}")
+
+
+def run(args, rest_client, series_filter):
+    """Do what the parsed command line asks for."""
+
     # Parse additional metadata tags
     additional_tags = parse_metadata_tags(args.metadata_tags)
 
@@ -231,9 +319,11 @@ Examples:
     # Handle metadata-only mode (query and write to TSV, no download)
     if args.metadata_only:
         # We'll need credentials for query even in metadata mode
-        username, password = read_credentials(args.credentials_file)
+        username = password = None
+        if rest_client is None:
+            username, password = read_credentials(args.credentials_file)
 
-        if username is None or password is None:
+        if rest_client is None and (username is None or password is None):
             username = input("UWO Username: ")
             password = getpass.getpass("UWO Password: ")
 
@@ -241,14 +331,15 @@ Examples:
         from cfmm2tar import dcm4che_utils
 
         # Create dcm4che utils instance
-        cfmm_dcm4che_utils = dcm4che_utils.Dcm4cheUtils(
-            args.dicom_connection,
-            username,
-            password,
-            args.dcm4che_options,
-            force_refresh_trust_store=args.refresh_trust_store,
-            tls_cipher=args.tls_cipher,
-        )
+        if rest_client is None:
+            cfmm_dcm4che_utils = dcm4che_utils.Dcm4cheUtils(
+                args.dicom_connection,
+                username,
+                password,
+                args.dcm4che_options,
+                force_refresh_trust_store=args.refresh_trust_store,
+                tls_cipher=args.tls_cipher,
+            )
 
         # Build matching key
         matching_key = f"-m StudyDescription='{args.study_search}' -m StudyDate='{args.date_search}' -m PatientName='{args.name_search}'"
@@ -263,9 +354,14 @@ Examples:
                 f"  Additional tags: {', '.join(f'{tag}:{name}' for tag, name in additional_tags.items())}"
             )
 
-        studies = cfmm_dcm4che_utils.get_study_metadata_by_matching_key(
-            matching_key, additional_tags
-        )
+        if rest_client is not None:
+            studies = rest_client.query_studies(
+                args.study_search, args.date_search, args.name_search, additional_tags
+            )
+        else:
+            studies = cfmm_dcm4che_utils.get_study_metadata_by_matching_key(
+                matching_key, additional_tags
+            )
 
         if not studies:
             print("No studies found matching the search criteria.")
@@ -275,8 +371,6 @@ Examples:
 
         # Write to TSV file in output_dir
         metadata_file = os.path.join(output_dir, "study_metadata.tsv")
-        import csv
-
         with open(metadata_file, "w", newline="") as f:
             # Build fieldnames: default fields plus any additional tags
             fieldnames = [
@@ -311,8 +405,6 @@ Examples:
         # Check if it's a TSV with header
         if lines and "\t" in lines[0]:
             # TSV format - look for StudyInstanceUID column
-            import csv
-
             reader = csv.DictReader(lines, delimiter="\t")
             for row in reader:
                 if "StudyInstanceUID" in row:
@@ -336,10 +428,16 @@ Examples:
         # UIDs provided via -u flag
         print(f"Will download {len(study_instance_uids)} studies by UID")
 
-    # Read or prompt for credentials
-    username, password = read_credentials(args.credentials_file)
+    if args.list_series:
+        write_series_list(args, rest_client, series_filter, study_instance_uids)
+        return
 
-    if username is None or password is None:
+    # Read or prompt for credentials
+    username = password = None
+    if rest_client is None:
+        username, password = read_credentials(args.credentials_file)
+
+    if rest_client is None and (username is None or password is None):
         username = input("UWO Username: ")
         password = getpass.getpass("UWO Password: ")
 
@@ -385,6 +483,8 @@ Examples:
                     additional_tags=additional_tags,
                     tls_cipher=args.tls_cipher,
                     use_gzip=args.use_gzip,
+                    rest_client=rest_client,
+                    series_filter=series_filter,
                 )
         else:
             # Normal mode - use search criteria (no specific UIDs provided)
@@ -407,6 +507,8 @@ Examples:
                 additional_tags=additional_tags,
                 tls_cipher=args.tls_cipher,
                 use_gzip=args.use_gzip,
+                rest_client=rest_client,
+                series_filter=series_filter,
             )
 
         # Clean up temp directory if empty

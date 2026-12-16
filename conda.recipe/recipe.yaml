@@ -25,6 +25,7 @@ requirements:
   run:
   - python >=3.11
   - pydicom >=3.0.1,<4
+  - requests >=2.31,<3
   - packaging 
   - platformdirs 
   - click

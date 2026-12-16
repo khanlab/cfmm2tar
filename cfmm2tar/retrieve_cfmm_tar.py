@@ -8,10 +8,12 @@ Date:   2018-05-22
 
 """
 
+import hashlib
 import logging
 import os
 import shutil
 import sys
+import tempfile
 
 import pydicom
 
@@ -59,6 +61,27 @@ def insert_tag(dicom_dir):
                 logger.exception(e)
 
 
+def tar_series_subset(sorter, depth, tar_dest_dir, series, use_gzip=False):
+    """
+    Tar part of a study, adding a suffix so it can't be mistaken for, or replace, the
+    full study's tar. The same set of series always gets the same suffix.
+    """
+    uids = sorted(s["SeriesInstanceUID"] for s in series)
+    suffix = "_series-" + hashlib.sha256("\n".join(uids).encode()).hexdigest()[:8]
+    outputs = []
+    with tempfile.TemporaryDirectory(dir=tar_dest_dir, prefix=".cfmm2tar_") as work_dir:
+        sorter.output_dir = work_dir
+        for path in sorter.tar(depth, use_gzip=use_gzip):
+            name = os.path.basename(path)
+            for ext in (".attached.tar.gz", ".attached.tar", ".tar.gz", ".tar"):
+                if name.endswith(ext):
+                    break
+            dest = os.path.join(tar_dest_dir, name[: -len(ext)] + suffix + ext)
+            os.replace(path, dest)
+            outputs.append(dest)
+    return outputs
+
+
 def main(
     uwo_username,
     uwo_password,
@@ -78,24 +101,37 @@ def main(
     additional_tags=None,
     tls_cipher="TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
     use_gzip=False,
+    rest_client=None,
+    series_filter=None,
 ):
     """
     main workflow: for each study: query,retrieve,tar
+
+    If rest_client is given it is used instead of the dcm4che tools, and the username,
+    password and dcm4che options are ignored. series_filter needs rest_client.
     """
+    if series_filter and rest_client is None:
+        raise ValueError("Choosing series needs the REST backend")
 
     logger = logging.getLogger(__name__)
 
     # Dcm4cheUtils
-    cfmm_dcm4che_utils = dcm4che_utils.Dcm4cheUtils(
-        connect,
-        uwo_username,
-        uwo_password,
-        other_options,
-        force_refresh_trust_store=force_refresh_trust_store,
-        tls_cipher=tls_cipher,
-    )
+    if rest_client is None:
+        cfmm_dcm4che_utils = dcm4che_utils.Dcm4cheUtils(
+            connect,
+            uwo_username,
+            uwo_password,
+            other_options,
+            force_refresh_trust_store=force_refresh_trust_store,
+            tls_cipher=tls_cipher,
+        )
 
-    if study_instance_uid == "*":
+    if study_instance_uid == "*" and rest_client is not None:
+        StudyInstanceUIDs = [
+            s["StudyInstanceUID"]
+            for s in rest_client.query_studies(PI_matching_key, study_date, patient_name)
+        ]
+    elif study_instance_uid == "*":
         #  matching key
         matching_key = f"-m StudyDescription='{PI_matching_key}' -m StudyDate='{study_date}' -m PatientName='{patient_name}'"
 
@@ -131,9 +167,17 @@ def main(
 
         # retrieve
         # retrieved_dicom_dir: example '/retrieve_dest_dir/1.3.12.2.1107.xx'
-        retrieved_dicom_dir = cfmm_dcm4che_utils.retrieve_by_StudyInstanceUID(
-            StudyInstanceUID, retrieve_dest_dir
-        )
+        if rest_client is not None:
+            retrieved_dicom_dir, series = rest_client.retrieve_study(
+                StudyInstanceUID, retrieve_dest_dir, series_filter
+            )
+            if retrieved_dicom_dir is None:
+                logger.warning(f"No matching series in StudyInstanceUID-{StudyInstanceUID}")
+                continue
+        else:
+            retrieved_dicom_dir = cfmm_dcm4che_utils.retrieve_by_StudyInstanceUID(
+                StudyInstanceUID, retrieve_dest_dir
+            )
 
         logger.info(f"retrieved dicoms to {retrieved_dicom_dir}")
 
@@ -195,7 +239,10 @@ def main(
             # according to CFMM's rule, folder depth is 5:
             # pi/project/study_date/patient/studyID_and_hash_studyInstanceUID
             # a list with one element, retrieved_dicom_dir contain's one study
-            tar_full_filenames = d.tar(5, use_gzip=use_gzip)
+            if series_filter:
+                tar_full_filenames = tar_series_subset(d, 5, tar_dest_dir, series, use_gzip)
+            else:
+                tar_full_filenames = d.tar(5, use_gzip=use_gzip)
 
             # if there is no dicom files in the retrieved folder, tar_full_filenames is None
             if not tar_full_filenames:

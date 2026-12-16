@@ -11,11 +11,15 @@ from .api import (
     download_studies,
     download_studies_from_metadata,
     query_metadata,
+    query_series,
 )
+from .rest_client import SeriesFilter
 
 __all__ = [
     "__version__",
     "query_metadata",
+    "query_series",
+    "SeriesFilter",
     "download_studies",
     "download_studies_from_metadata",
 ]
